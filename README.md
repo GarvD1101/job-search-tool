@@ -1,6 +1,8 @@
 # Fresher Radar
 
-Live Application: [https://job-search-tool-rho.vercel.app/](https://job-search-tool-rho.vercel.app/)
+- **Live Application**: [https://job-search-tool-rho.vercel.app/](https://job-search-tool-rho.vercel.app/)
+- **Video Walkthrough**: YT_URL
+- **Submission Workbook**: [docs/submission/submission_workbook.xlsx](docs/submission/submission_workbook.xlsx)
 
 Fresher Radar collects real entry-level job and internship posts for Indian graduates from public sources.
 It rejects non-fresher listings with deterministic rules, tags role and city using an LLM, and eliminates duplicate postings.
