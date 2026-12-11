@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +171,7 @@ def run_whatif_analysis(
     override_config: dict[str, Any],
     posts: list[RawPost],
     limit: int | None = None,
+    current_time: datetime | None = None,
 ) -> dict[str, Any]:
     """Compare filter decisions across raw posts under base and override configurations."""
     base_engine = FilterRuleEngine(base_config)
@@ -183,8 +185,8 @@ def run_whatif_analysis(
 
     for raw in candidates:
         norm = normalize_post(raw.source, raw.source_id, raw.payload)
-        base_dec, base_reason = base_engine.evaluate(norm)
-        ov_dec, ov_reason = override_engine.evaluate(norm)
+        base_dec, base_reason = base_engine.evaluate(norm, current_time=current_time)
+        ov_dec, ov_reason = override_engine.evaluate(norm, current_time=current_time)
 
         base_counts[base_dec] = base_counts.get(base_dec, 0) + 1
         override_counts[ov_dec] = override_counts.get(ov_dec, 0) + 1

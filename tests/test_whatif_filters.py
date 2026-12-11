@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from pipeline.sources.base import RawPost
@@ -61,10 +63,9 @@ def test_apply_config_override():
 
 def test_run_whatif_analysis_with_fake_posts():
     """Verify what-if analysis correctly detects decision shifts with fake data."""
-    # Post posted 35 days ago (relative to November 2026)
-    dt_35d_ago = "2026-10-16T12:00:00Z"
-    # Post posted 5 days ago
-    dt_5d_ago = "2026-11-15T12:00:00Z"
+    reference_time = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
+    dt_35d_ago = (reference_time - timedelta(days=35)).isoformat()
+    dt_5d_ago = (reference_time - timedelta(days=5)).isoformat()
 
     fake_posts = [
         # Post 1: Software Engineer Trainee posted 35 days ago.
@@ -136,7 +137,12 @@ def test_run_whatif_analysis_with_fake_posts():
     }
 
     override_config = apply_config_override(base_config, ["recency_days=30"])
-    results = run_whatif_analysis(base_config, override_config, fake_posts)
+    results = run_whatif_analysis(
+        base_config,
+        override_config,
+        fake_posts,
+        current_time=reference_time,
+    )
 
     assert results["total_evaluated"] == 3
     # In base: fake-1 (accept), fake-2 (reject), fake-3 (accept) -> 2 accept, 1 reject
