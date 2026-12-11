@@ -128,4 +128,11 @@ Fix: Wrapped getLastRefresh() in web/src/lib/jobs.ts with Next.js unstable_cache
 Commit: pending
 Next time: Audit all global layout and navigation components to ensure zero uncached database queries on warm page loads.
 
+## 2026-12-11 16:07  Time-Dependent Fixture Failure in test_whatif_filters.py
+Symptom: CI failed on tests/test_whatif_filters.py::test_run_whatif_analysis_with_fake_posts with AssertionError: assert 1 == 2 on base_counts["accept"].
+Root cause: The test used hardcoded October 2026 dates while FilterRuleEngine.evaluate defaulted to datetime.now(timezone.utc). Once the calendar crossed 45 days past 2026-10-16, the baseline 45-day recency rule rejected fake-1 as stale.
+Fix: Added an optional current_time parameter to run_whatif_analysis in scripts/whatif_filters.py and updated test_run_whatif_analysis_with_fake_posts to pass a deterministic reference_time with dates computed via timedelta.
+Commit: pending
+Next time: Always inject an explicit reference timestamp in recency tests instead of relying on wall-clock time against static date literals.
+
 
