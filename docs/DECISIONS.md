@@ -126,3 +126,20 @@ Verified on the official Groq pricing documentation as of 2026-11-17:
 3. Performance Optimization via Server-Side Caching:
    - Wrapped database access in Next.js `unstable_cache` (`revalidate: 300`) for `/api/jobs` and `getLastRefresh()`.
    - Ensured zero uncached database round trips on warm page visits.
+
+---
+
+## 2026-12-11  Jooble Link Freshness, Cross-Run Dedup Refresh, and Unseen Expiry
+
+1. True Fetch Timestamp Tracking (`last_seen_at`):
+   - `save_jobs()` previously set `last_seen_at = NOW()` on every `filter` stage run across the 7-day `raw_posts` retention window, inflating `last_seen_at` by up to 7 days after upstream removal.
+   - `NormalizedJob` now carries `raw_posts.fetched_at`, and `save_jobs()` updates `last_seen_at` using `GREATEST(jobs.last_seen_at, COALESCE(EXCLUDED.last_seen_at, jobs.last_seen_at))`.
+
+2. Cross-Run Duplicate URL Refresh:
+   - Jooble periodically rotates listing `source_id`s and marks old `desc/<id>` / `away/<id>` URLs unavailable while keeping the role live under a new `source_id`.
+   - `Deduplicator` now ranks same-cluster candidates preferring direct ATS (`greenhouse`) first, then newest `(fetched_at, posted_at)` before richness score.
+   - `reconcile_cross_run_duplicates()` matches new survivors against existing `active`/`pending_tag` rows by `dedup_key`, marks rotated IDs as `duplicate`, and refreshes the existing active row's `url`, `posted_at`, `last_seen_at`, and `sources` (without overwriting direct `greenhouse` URLs with `jooble` URLs).
+
+3. Source-Specific Unseen Expiry Window (Deviation from 14-day uniform rule):
+   - Set `jooble_unseen_expire_days: 5` in `config/filters.yaml` while retaining `unseen_expire_days: 14` for Greenhouse boards and `max_age_days: 45` on `posted_at`.
+   - `run_expire_and_prune()` also runs at the end of `TagManager.run_production_mode()` so newly promoted jobs older than 45 days do not remain active.

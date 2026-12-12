@@ -1,9 +1,11 @@
 import logging
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import psycopg
+import yaml
 from psycopg.types.json import Jsonb
 
 from pipeline.sources.base import RawPost
@@ -198,7 +200,7 @@ def save_jobs(jobs_to_save: list[Any], db_url: str | None = None) -> int:
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s, 'rule',
-        NOW(), NOW()
+        COALESCE(%s, NOW()), COALESCE(%s, NOW())
     )
     ON CONFLICT (source, source_id)
     DO UPDATE SET
@@ -223,29 +225,36 @@ def save_jobs(jobs_to_save: list[Any], db_url: str | None = None) -> int:
         END,
         rule_decision = EXCLUDED.rule_decision,
         rule_reason = EXCLUDED.rule_reason,
-        last_seen_at = NOW();
+        last_seen_at = GREATEST(
+            jobs.last_seen_at,
+            COALESCE(EXCLUDED.last_seen_at, jobs.last_seen_at)
+        );
     """
-    records = [
-        (
-            pj.job.source,
-            str(pj.job.source_id),
-            getattr(pj, "dedup_key", None) or pj.canonical_key,
-            pj.canonical_key,
-            pj.job.title,
-            pj.job.company,
-            pj.job.location_text,
-            pj.job.description,
-            pj.job.url,
-            pj.job.origin_site,
-            pj.sources or [pj.job.source],
-            pj.job.posted_at,
-            pj.status,
-            pj.duplicate_of,
-            pj.rule_decision,
-            pj.rule_reason,
+    records = []
+    for pj in jobs_to_save:
+        fetched_at = getattr(pj.job, "fetched_at", None)
+        records.append(
+            (
+                pj.job.source,
+                str(pj.job.source_id),
+                getattr(pj, "dedup_key", None) or pj.canonical_key,
+                pj.canonical_key,
+                pj.job.title,
+                pj.job.company,
+                pj.job.location_text,
+                pj.job.description,
+                pj.job.url,
+                pj.job.origin_site,
+                pj.sources or [pj.job.source],
+                pj.job.posted_at,
+                pj.status,
+                pj.duplicate_of,
+                pj.rule_decision,
+                pj.rule_reason,
+                fetched_at,
+                fetched_at,
+            )
         )
-        for pj in jobs_to_save
-    ]
     try:
         with psycopg.connect(target_url, autocommit=True) as conn:
             with conn.cursor() as cur:
@@ -259,29 +268,228 @@ def save_jobs(jobs_to_save: list[Any], db_url: str | None = None) -> int:
         raise RuntimeError(f"Database jobs insertion failed: {safe_msg}") from None
 
 
-def run_expire_and_prune(db_url: str | None = None) -> dict[str, int]:
-    """Expire jobs unseen for 14 days or posted >45 days ago.
+def _to_timestamp(dt: datetime | None) -> float:
+    if dt is None:
+        return 0.0
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    return dt.timestamp()
 
-    Also prunes raw_posts older than 7 days.
+
+def load_existing_dedup_index(db_url: str | None = None) -> dict[str, dict[str, Any]]:
+    """Load existing active/pending_tag/needs_review jobs keyed by dedup_key."""
+    target_url = db_url or get_db_url()
+    if not target_url:
+        return {}
+
+    query = """
+    SELECT source, source_id, canonical_key, dedup_key, url,
+           posted_at, last_seen_at, sources, status
+    FROM jobs
+    WHERE dedup_key IS NOT NULL
+      AND status IN ('active', 'pending_tag', 'needs_review')
+    ORDER BY (status = 'active') DESC, last_seen_at DESC;
     """
+    index: dict[str, dict[str, Any]] = {}
+    try:
+        with psycopg.connect(target_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                for row in cur.fetchall():
+                    dkey = row[3]
+                    if dkey not in index:
+                        index[dkey] = {
+                            "source": row[0],
+                            "source_id": str(row[1]),
+                            "canonical_key": row[2],
+                            "dedup_key": dkey,
+                            "url": row[4],
+                            "posted_at": row[5],
+                            "last_seen_at": row[6],
+                            "sources": list(row[7] or []),
+                            "status": row[8],
+                        }
+    except Exception as exc:
+        safe_msg = str(exc)
+        if "@" in safe_msg:
+            safe_msg = "Database connection error (credentials masked)"
+        logger.warning("Could not load existing dedup index: %s", safe_msg)
+    return index
+
+
+def reconcile_cross_run_duplicates(
+    processed_jobs: list[Any],
+    existing_by_dedup_key: dict[str, dict[str, Any]],
+) -> tuple[int, list[dict[str, Any]]]:
+    """Match new survivors against existing DB jobs to prevent duplicate cards and refresh URLs."""
+    if not existing_by_dedup_key:
+        return 0, []
+
+    retagged_as_dup = 0
+    refreshes_by_id: dict[tuple[str, str], dict[str, Any]] = {}
+    remapped_keys: dict[str, str] = {}
+
+    for pj in processed_jobs:
+        if pj.status != "pending_tag":
+            continue
+
+        dkey = getattr(pj, "dedup_key", None) or pj.canonical_key
+        existing = existing_by_dedup_key.get(dkey)
+        if not existing:
+            continue
+
+        ex_source = existing["source"]
+        ex_source_id = str(existing["source_id"])
+        cand_source = pj.job.source
+        cand_source_id = str(pj.job.source_id)
+
+        if (ex_source, ex_source_id) == (cand_source, cand_source_id):
+            continue
+
+        # Candidate is a newer/rotated source_id for an already tracked job
+        remapped_keys[pj.canonical_key] = existing["canonical_key"]
+        pj.status = "duplicate"
+        pj.rule_decision = "duplicate"
+        pj.rule_reason = f"cross_run_match_of_{existing['canonical_key'][:8]}"
+        pj.duplicate_of = existing["canonical_key"]
+        retagged_as_dup += 1
+
+        # Refresh the existing job URL if upgrading to greenhouse or same-source is fresher
+        cand_fetch = getattr(pj.job, "fetched_at", None)
+        should_update_url = False
+        if ex_source != "greenhouse" and cand_source == "greenhouse":
+            should_update_url = True
+        elif ex_source == cand_source:
+            ex_seen_ts = _to_timestamp(existing.get("last_seen_at"))
+            cand_fetch_ts = _to_timestamp(cand_fetch)
+            if cand_fetch is None or cand_fetch_ts >= ex_seen_ts:
+                should_update_url = True
+            elif _to_timestamp(pj.job.posted_at) > _to_timestamp(existing.get("posted_at")):
+                should_update_url = True
+
+        merged_sources = sorted(
+            set(existing.get("sources") or [ex_source]) | set(pj.sources or [cand_source])
+        )
+        key = (ex_source, ex_source_id)
+        prev = refreshes_by_id.get(key)
+        if prev is None or _to_timestamp(cand_fetch) >= _to_timestamp(prev.get("last_seen_at")):
+            refreshes_by_id[key] = {
+                "source": ex_source,
+                "source_id": ex_source_id,
+                "url": pj.job.url if (should_update_url and pj.job.url) else existing["url"],
+                "posted_at": (
+                    pj.job.posted_at
+                    if (should_update_url and pj.job.posted_at is not None)
+                    else existing.get("posted_at")
+                ),
+                "last_seen_at": cand_fetch,
+                "sources": merged_sources,
+            }
+
+    if remapped_keys:
+        for pj in processed_jobs:
+            if pj.duplicate_of and pj.duplicate_of in remapped_keys:
+                pj.duplicate_of = remapped_keys[pj.duplicate_of]
+
+    return retagged_as_dup, list(refreshes_by_id.values())
+
+
+def apply_existing_job_refreshes(
+    refreshes: list[dict[str, Any]],
+    db_url: str | None = None,
+) -> int:
+    """Update url, posted_at, last_seen_at, and sources on existing active jobs."""
+    target_url = db_url or get_db_url()
+    if not target_url or not refreshes:
+        return 0
+
+    update_sql = """
+    UPDATE jobs
+    SET url = %s,
+        posted_at = COALESCE(%s, posted_at),
+        last_seen_at = GREATEST(last_seen_at, COALESCE(%s, last_seen_at)),
+        sources = %s
+    WHERE source = %s AND source_id = %s;
+    """
+    records = [
+        (
+            r["url"],
+            r.get("posted_at"),
+            r.get("last_seen_at"),
+            r["sources"],
+            r["source"],
+            str(r["source_id"]),
+        )
+        for r in refreshes
+    ]
+    try:
+        with psycopg.connect(target_url, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.executemany(update_sql, records)
+                return len(records)
+    except Exception as exc:
+        safe_msg = str(exc)
+        if "@" in safe_msg:
+            safe_msg = "Database connection error (credentials masked)"
+        logger.error("Failed refreshing existing jobs: %s", safe_msg)
+        raise RuntimeError(f"Database jobs refresh failed: {safe_msg}") from None
+
+
+def load_recency_settings(config_path: str = "config/filters.yaml") -> tuple[int, int, int]:
+    """Load (max_age_days, unseen_expire_days, jooble_unseen_expire_days) from filters.yaml."""
+    path = Path(config_path)
+    if not path.exists():
+        return 45, 14, 5
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        rec = cfg.get("recency", {})
+        return (
+            int(rec.get("max_age_days", 45)),
+            int(rec.get("unseen_expire_days", 14)),
+            int(rec.get("jooble_unseen_expire_days", 5)),
+        )
+    except Exception:
+        return 45, 14, 5
+
+
+def run_expire_and_prune(
+    db_url: str | None = None,
+    max_age_days: int | None = None,
+    default_unseen_days: int | None = None,
+    jooble_unseen_days: int | None = None,
+) -> dict[str, int]:
+    """Expire stale or unseen jobs and prune raw_posts older than 7 days."""
     target_url = db_url or get_db_url()
     if not target_url:
         return {"expired": 0, "untagged_rejected": 0, "pruned_raw": 0}
+
+    cfg_max_age, cfg_default_unseen, cfg_jooble_unseen = load_recency_settings()
+    age_days = max_age_days if max_age_days is not None else cfg_max_age
+    unseen_days = (
+        default_unseen_days if default_unseen_days is not None else cfg_default_unseen
+    )
+    jooble_days = (
+        jooble_unseen_days if jooble_unseen_days is not None else cfg_jooble_unseen
+    )
 
     counts = {"expired": 0, "untagged_rejected": 0, "pruned_raw": 0}
     try:
         with psycopg.connect(target_url, autocommit=True) as conn:
             with conn.cursor() as cur:
-                # 1. Expire active/pending_tag jobs older than 14d or posted >45d
-                cur.execute("""
+                # 1. Expire active/pending_tag jobs past unseen threshold or max age
+                cur.execute(
+                    """
                     UPDATE jobs
                     SET status = 'expired'
                     WHERE status IN ('active', 'pending_tag')
                       AND (
-                        last_seen_at < NOW() - INTERVAL '14 days'
-                        OR posted_at < NOW() - INTERVAL '45 days'
+                        (source = 'jooble' AND last_seen_at < NOW() - make_interval(days => %s))
+                        OR (source <> 'jooble' AND last_seen_at < NOW() - make_interval(days => %s))
+                        OR posted_at < NOW() - make_interval(days => %s)
                       );
-                """)
+                    """,
+                    (jooble_days, unseen_days, age_days),
+                )
                 counts["expired"] = cur.rowcount
 
                 # 2. Untagged rows that fail rules become rejected

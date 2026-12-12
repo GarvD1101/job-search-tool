@@ -17,6 +17,7 @@ from pipeline.store import (
     get_today_token_usage,
     load_pending_jobs,
     record_llm_call,
+    run_expire_and_prune,
     update_tagged_jobs,
 )
 
@@ -464,6 +465,11 @@ class TagManager:
         if tagged_records:
             updated_count = update_tagged_jobs(tagged_records)
             logger.info("Updated %d jobs in database with LLM tags", updated_count)
+            expire_counts = run_expire_and_prune()
+            logger.info(
+                "Post-tag expire check: %d expired",
+                expire_counts.get("expired", 0),
+            )
 
         model_cfg = self.pricing_config.get("models", {}).get(self.model, {})
         inp_price = float(model_cfg.get("input_price_per_1m", 0.075))

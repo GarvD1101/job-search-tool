@@ -158,6 +158,27 @@ def job_richness_score(job: NormalizedJob) -> int:
     return score
 
 
+def _timestamp_or_zero(dt: object) -> float:
+    if dt is None:
+        return 0.0
+    try:
+        return float(dt.timestamp())  # type: ignore[attr-defined]
+    except Exception:
+        return 0.0
+
+
+def _master_sort_key(item: tuple[NormalizedJob, str, str]) -> tuple[int, float, float, int]:
+    """Rank candidates preferring direct ATS (greenhouse), freshest fetch/post, then richness."""
+    job = item[0]
+    is_direct_ats = 1 if job.source == "greenhouse" else 0
+    return (
+        is_direct_ats,
+        _timestamp_or_zero(job.fetched_at),
+        _timestamp_or_zero(job.posted_at),
+        job_richness_score(job),
+    )
+
+
 class Deduplicator:
     """Two-tier deduplication engine for job posts."""
 
@@ -212,10 +233,15 @@ class Deduplicator:
         all_processed: list[ProcessedJob] = []
 
         for key, group in tier1_buckets.items():
-            # Best record has highest richness score
-            group.sort(key=lambda item: job_richness_score(item[0]), reverse=True)
+            # Prefer direct ATS, then freshest fetched/posted URL, then richness
+            group.sort(key=_master_sort_key, reverse=True)
             master_job, master_dec, master_reason = group[0]
             sources_set = {j.source for j, _, _ in group}
+            fetched_dates = [j.fetched_at for j, _, _ in group if j.fetched_at is not None]
+            if fetched_dates:
+                latest_fetch = max(fetched_dates)
+                if master_job.fetched_at is None or latest_fetch > master_job.fetched_at:
+                    master_job.fetched_at = latest_fetch
 
             master_processed = ProcessedJob(
                 job=master_job,
@@ -255,6 +281,16 @@ class Deduplicator:
                 )
 
         # Tier 2: Fuzzy matching among tier 1 masters
+        # Prefer direct ATS masters first, then freshest fetch/post
+        tier1_masters.sort(
+            key=lambda pj: (
+                1 if pj.job.source == "greenhouse" else 0,
+                _timestamp_or_zero(pj.job.fetched_at),
+                _timestamp_or_zero(pj.job.posted_at),
+                job_richness_score(pj.job),
+            ),
+            reverse=True,
+        )
         # Check pairwise within the same normalized company and city/remote
         final_survivors: list[ProcessedJob] = []
         tier2_dup_map: dict[str, str] = {}  # child_key -> master_key
@@ -295,6 +331,18 @@ class Deduplicator:
                     matched_master.sources.append(candidate.job.source)
                     matched_master.sources.sort()
                     stats["cross_source_duplicates"] += 1
+
+                # Keep the freshest fetch timestamp and live same-source URL on master
+                cand_fetch = _timestamp_or_zero(candidate.job.fetched_at)
+                mast_fetch = _timestamp_or_zero(matched_master.job.fetched_at)
+                if candidate.job.fetched_at is not None and (
+                    matched_master.job.fetched_at is None or cand_fetch > mast_fetch
+                ):
+                    matched_master.job.fetched_at = candidate.job.fetched_at
+                    if matched_master.job.source == candidate.job.source and candidate.job.url:
+                        matched_master.job.url = candidate.job.url
+                        if candidate.job.posted_at is not None:
+                            matched_master.job.posted_at = candidate.job.posted_at
 
                 candidate.status = "duplicate"
                 candidate.rule_decision = "duplicate"
