@@ -3,6 +3,8 @@
 
 recency:
   max_age_days: 45
+  unseen_expire_days: 14
+  jooble_unseen_expire_days: 5
 
 location:
   known_non_india:

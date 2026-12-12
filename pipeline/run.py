@@ -19,8 +19,11 @@ from pipeline.sources.base import BaseSourceAdapter, RawPost
 from pipeline.sources.greenhouse import GreenhouseAdapter
 from pipeline.sources.jooble import JoobleAdapter
 from pipeline.store import (
+    apply_existing_job_refreshes,
     finish_pipeline_run,
+    load_existing_dedup_index,
     load_raw_posts,
+    reconcile_cross_run_duplicates,
     resolve_run_trigger,
     run_expire_and_prune,
     save_jobs,
@@ -326,7 +329,9 @@ def run_filter_stage(
     suspicious_non_rejected: list[dict[str, str]] = []
 
     for raw in raw_posts:
-        norm = normalize_post(raw.source, raw.source_id, raw.payload)
+        norm = normalize_post(
+            raw.source, raw.source_id, raw.payload, fetched_at=raw.fetched_at
+        )
         dec, reason = engine.evaluate(norm)
 
         # Track stats
@@ -438,17 +443,30 @@ def run_filter_stage(
                 )
             )
 
-    # 3. Deduplicate survivors
+    # 3. Deduplicate survivors (within raw_posts and against existing DB jobs)
     processed_survivors, dedup_stats = dedup.deduplicate(survivors)
+    existing_index = load_existing_dedup_index()
+    cross_run_dups, existing_refreshes = reconcile_cross_run_duplicates(
+        processed_survivors, existing_index
+    )
+    dedup_stats["cross_run_duplicates"] = cross_run_dups
+    dedup_stats["total_survivors"] = max(
+        0, dedup_stats["total_survivors"] - cross_run_dups
+    )
 
     # 4. Combine all jobs
     all_jobs_to_save = processed_survivors + rejects
     saved_count = save_jobs(all_jobs_to_save)
+    refreshed_count = apply_existing_job_refreshes(existing_refreshes)
+    dedup_stats["existing_urls_refreshed"] = refreshed_count
     logger.info(
-        "Persisted %d jobs to database (%d survivors, %d duplicates, %d rejected)",
+        "Persisted %d jobs to database (%d survivors, %d duplicates, %d cross-run, "
+        "%d refreshed URLs, %d rejected)",
         saved_count,
         dedup_stats["total_survivors"],
         dedup_stats["tier1_duplicates"] + dedup_stats["tier2_duplicates"],
+        cross_run_dups,
+        refreshed_count,
         len(rejects),
     )
 

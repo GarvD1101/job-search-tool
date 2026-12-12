@@ -18,6 +18,7 @@ class NormalizedJob:
     posted_at: datetime | None
     salary: str | None = None
     job_type: str | None = None
+    fetched_at: datetime | None = None
 
 
 EMAIL_REGEX = re.compile(
@@ -102,7 +103,12 @@ def parse_datetime(dt_val: Any) -> datetime | None:
         return None
 
 
-def normalize_post(source: str, source_id: str, payload: dict[str, Any]) -> NormalizedJob:
+def normalize_post(
+    source: str,
+    source_id: str,
+    payload: dict[str, Any],
+    fetched_at: datetime | None = None,
+) -> NormalizedJob:
     """Normalize a raw job post from Jooble or Greenhouse into a NormalizedJob."""
     if source == "jooble":
         title = clean_text(str(payload.get("title", "")))
@@ -131,6 +137,7 @@ def normalize_post(source: str, source_id: str, payload: dict[str, Any]) -> Norm
             posted_at=posted_at,
             salary=salary,
             job_type=job_type,
+            fetched_at=fetched_at,
         )
 
     elif source == "greenhouse":
@@ -159,6 +166,7 @@ def normalize_post(source: str, source_id: str, payload: dict[str, Any]) -> Norm
             posted_at=posted_at,
             salary=None,
             job_type=None,
+            fetched_at=fetched_at,
         )
 
     else:
@@ -180,4 +188,5 @@ def normalize_post(source: str, source_id: str, payload: dict[str, Any]) -> Norm
             description=desc,
             url=url,
             posted_at=posted_at,
+            fetched_at=fetched_at,
         )
